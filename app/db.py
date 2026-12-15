@@ -3,14 +3,15 @@
 Uses DATABASE_URL from .env or falls back to env vars.
 """
 
-from pathlib import Path
+from datetime import date, datetime
+from decimal import Decimal
 
 from psycopg import connect, sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
 from app.config import settings
-from app.mapping_rules import CoaAccount
+from app.mapping_rules import CoaAccount, DraftLines
 
 
 def get_conn(*, row_factory=dict_row):
@@ -22,19 +23,138 @@ _HAS_BRANCHES: bool | None = None
 
 
 def _has_branches_table() -> bool:
-    """Detect if branches table exists (cached)."""
+    """Detect if branches table exists (cached only after a successful check).
+
+    Kalau DB sedang tidak terjangkau, jangan cache ``False`` — nanti app
+    terus jalan di mode "tanpa cabang" sampai restart dan data bisa
+    masuk/terfilter ke cabang yang salah.
+    """
     global _HAS_BRANCHES
     if _HAS_BRANCHES is None:
         try:
             with get_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT 1 FROM information_schema.tables WHERE table_name = 'branches'"
+                        "SELECT 1 FROM information_schema.tables "
+                        "WHERE table_schema = current_schema() AND table_name = 'branches'"
                     )
                     _HAS_BRANCHES = cur.fetchone() is not None
         except Exception:  # noqa: BLE001
-            _HAS_BRANCHES = False
+            return False
     return _HAS_BRANCHES
+
+
+# --------------------------------------------------------------------------
+# AUDIT LOG & status lifecycle
+# --------------------------------------------------------------------------
+#: Perpindahan status draft yang boleh. SYNCED = final (sudah di Accurate):
+#: koreksi harus lewat jurnal pembalik, bukan dibuka ulang.
+ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "PENDING": frozenset({"APPROVED", "REJECTED"}),
+    "REJECTED": frozenset({"PENDING"}),
+    "APPROVED": frozenset({"PENDING", "SYNCED"}),
+    "SYNCED": frozenset(),
+}
+#: Status draft yang isinya tidak boleh berubah lagi (tidak bisa ditimpa ingest
+#: ulang / dihitung ulang).
+LOCKED_STATUSES = frozenset({"APPROVED", "SYNCED"})
+#: Status raw_transactions yang mengikuti status draft-nya.
+_RAW_STATUS_FOR_DRAFT = {
+    "PENDING": "DRAFTED",
+    "APPROVED": "APPROVED",
+    "REJECTED": "REJECTED",
+    "SYNCED": "SYNCED",
+}
+
+
+def _jsonable(value):
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return value
+
+
+def _audit(cur, table: str, record_id, action: str, old=None, new=None, actor: str | None = None) -> None:
+    """Catat satu perubahan ke audit_log (dalam transaksi yang sama)."""
+    cur.execute(
+        """
+        INSERT INTO audit_log (table_name, record_id, action, old_values, new_values, actor)
+        VALUES (%(t)s, %(id)s, %(a)s, %(old)s, %(new)s, %(actor)s)
+        """,
+        {
+            "t": table,
+            "id": record_id,
+            "a": action,
+            "old": Json(_jsonable(old)) if old is not None else None,
+            "new": Json(_jsonable(new)) if new is not None else None,
+            "actor": (actor or "system").strip() or "system",
+        },
+    )
+
+
+def _load_coa_map(cur) -> dict[str, CoaAccount]:
+    cur.execute("SELECT id, account_code, account_name FROM chart_of_accounts WHERE is_active = true")
+    return {
+        r["account_code"]: CoaAccount(id=r["id"], account_code=r["account_code"], account_name=r["account_name"])
+        for r in cur.fetchall()
+    }
+
+
+def _build_lines(cur, payload: dict) -> DraftLines:
+    from app.calculator import calculate
+    from app.mapping_rules import build_draft
+
+    return build_draft(calculate(payload), _load_coa_map(cur))
+
+
+def _write_draft_lines(cur, draft_id: int, lines: DraftLines) -> None:
+    """Ganti seluruh baris jurnal + total header satu draft."""
+    cur.execute("DELETE FROM journal_draft_items WHERE journal_draft_id = %(id)s", {"id": draft_id})
+    for item in lines.items:
+        cur.execute(
+            """
+            INSERT INTO journal_draft_items (journal_draft_id, line_no, account_id, debit, credit, description)
+            VALUES (%(journal_draft_id)s, %(line_no)s, %(account_id)s, %(debit)s, %(credit)s, %(description)s)
+            """,
+            {
+                "journal_draft_id": draft_id,
+                "line_no": item.line_no,
+                "account_id": item.account_id,
+                "debit": item.debit,
+                "credit": item.credit,
+                "description": item.description,
+            },
+        )
+    cur.execute(
+        """
+        UPDATE journal_drafts
+           SET total_debit = %(d)s, total_credit = %(c)s,
+               ai_model = 'rules-engine-v1', ai_reasoning = %(why)s, confidence = %(conf)s
+         WHERE id = %(id)s
+        """,
+        {
+            "d": lines.total_debit,
+            "c": lines.total_credit,
+            "why": lines.reasoning,
+            "conf": lines.confidence,
+            "id": draft_id,
+        },
+    )
+
+
+def _sync_raw_status(cur, draft_id: int, draft_status: str) -> None:
+    cur.execute(
+        """
+        UPDATE raw_transactions SET status = %(s)s, error_message = NULL
+         WHERE id = (SELECT raw_transaction_id FROM journal_drafts WHERE id = %(id)s)
+        """,
+        {"s": _RAW_STATUS_FOR_DRAFT[draft_status], "id": draft_id},
+    )
 
 
 def _build_draft_select() -> str:
@@ -98,7 +218,8 @@ def list_branches(active_only: bool = False) -> list[dict]:
 def resolve_branch_id(cur, branch_code: str | None) -> int:
     """Kode cabang -> id.
 
-    Kalau `branch_code` kosong: pakai PUSAT (kalau ada) atau cabang aktif pertama.
+    Kalau `branch_code` kosong: hanya boleh kalau cuma ada SATU cabang aktif.
+    Kalau ada beberapa cabang, kode wajib diisi — jangan menebak.
     Kalau `branch_code` diisi tapi tidak dikenal: raise ValueError — supaya data
     tidak diam-diam masuk ke cabang yang salah setelah cabang di-rename.
     """
@@ -115,21 +236,15 @@ def resolve_branch_id(cur, branch_code: str | None) -> int:
             cur.execute("SELECT branch_code FROM branches ORDER BY id")
             known = ", ".join(r["branch_code"] for r in cur.fetchall()) or "belum ada"
             raise ValueError(f"Cabang '{code}' tidak dikenal. Pilihan: {known}.")
-        # Tanpa kode: PUSAT kalau ada, kalau tidak cabang aktif pertama
-        cur.execute("SELECT id FROM branches WHERE branch_code = 'PUSAT'")
-        row = cur.fetchone()
-        if row:
-            return row["id"]
-        cur.execute("SELECT id FROM branches WHERE is_active ORDER BY id LIMIT 1")
-        row = cur.fetchone()
-        if row:
-            return row["id"]
-        cur.execute(
-            "INSERT INTO branches (branch_code, branch_name) VALUES ('PUSAT', 'Cabang Utama') "
-            "ON CONFLICT (branch_code) DO NOTHING"
-        )
-        cur.execute("SELECT id FROM branches WHERE branch_code = 'PUSAT'")
-        return cur.fetchone()["id"]
+        # Tanpa kode: hanya aman kalau cabang aktif cuma satu.
+        cur.execute("SELECT id, branch_code FROM branches WHERE is_active ORDER BY id")
+        active = cur.fetchall()
+        if len(active) == 1:
+            return active[0]["id"]
+        if not active:
+            raise ValueError("Belum ada cabang aktif. Tambahkan cabang dulu di menu Cabang.")
+        known = ", ".join(r["branch_code"] for r in active)
+        raise ValueError(f"Kode cabang wajib diisi (ada {len(active)} cabang aktif: {known}).")
     except ValueError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -159,7 +274,7 @@ def branch_usage(branch_id: int) -> dict:
             return dict(row)
 
 
-def create_branch(branch_code: str, branch_name: str, city: str | None = None) -> dict:
+def create_branch(branch_code: str, branch_name: str, city: str | None = None, actor: str = "system") -> dict:
     """Tambah cabang baru. Kode & nama wajib."""
     code = (branch_code or "").strip().upper().replace(" ", "-")
     name = (branch_name or "").strip()
@@ -177,6 +292,7 @@ def create_branch(branch_code: str, branch_name: str, city: str | None = None) -
             row = cur.fetchone()
             if row is None:
                 raise RuntimeError("Gagal membuat cabang (tidak ada row kembali).")
+            _audit(cur, "branches", row["id"], "INSERT", None, dict(row), actor)
             return dict(row)
 
 
@@ -187,6 +303,7 @@ def update_branch(
     branch_name: str | None = None,
     city: str | None = None,
     is_active: bool | None = None,
+    actor: str = "system",
 ) -> dict:
     """Edit cabang (rename kode/nama/kota, aktif-nonaktif). Field None = tidak diubah."""
     params = {
@@ -198,6 +315,10 @@ def update_branch(
     }
     with get_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT " + _BRANCH_COLS + " FROM branches WHERE id = %(id)s FOR UPDATE", {"id": branch_id})
+            before = cur.fetchone()
+            if before is None:
+                raise ValueError(f"Cabang id {branch_id} tidak ditemukan.")
             cur.execute(
                 sql.SQL(
                     """
@@ -213,12 +334,11 @@ def update_branch(
                 params,
             )
             row = cur.fetchone()
-            if row is None:
-                raise ValueError(f"Cabang id {branch_id} tidak ditemukan.")
+            _audit(cur, "branches", branch_id, "UPDATE", dict(before), dict(row), actor)
             return dict(row)
 
 
-def delete_branch(branch_id: int) -> None:
+def delete_branch(branch_id: int, actor: str = "system") -> None:
     """Hapus cabang — ditolak kalau masih punya transaksi/draft (data historis aman)."""
     usage = branch_usage(branch_id)
     if usage["raw_transactions"] or usage["drafts"]:
@@ -228,34 +348,58 @@ def delete_branch(branch_id: int) -> None:
         )
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM branches WHERE id = %(id)s", {"id": branch_id})
+            cur.execute(
+                "DELETE FROM branches WHERE id = %(id)s RETURNING " + _BRANCH_COLS, {"id": branch_id}
+            )
+            gone = cur.fetchone()
+            if gone:
+                _audit(cur, "branches", branch_id, "DELETE", dict(gone), None, actor)
 
 
+def ingest_transaction(payload: dict, actor: str = "system"):
+    """Simpan satu transaksi POS dan buat/perbarui draft jurnalnya.
 
-def ingest_transaction(payload: dict):
-    """Insert a raw transaction and generate journal draft.
+    Satu invoice per cabang = satu raw_transaction = satu draft.
 
-    Returns: (raw_txn_id, draft_id) on success.
+    - Invoice baru  → raw_transaction + draft baru (PENDING).
+    - Invoice sudah ada & draft-nya masih PENDING/REJECTED → payload diganti,
+      draft YANG SAMA dihitung ulang dan kembali ke PENDING (tidak ada draft dobel).
+    - Invoice sudah ada & draft-nya APPROVED/SYNCED → ditolak (ValueError).
+      Jurnal yang sudah disetujui tidak boleh berubah diam-diam.
+
+    Semua langkah dalam satu transaksi DB; kalau ada yang gagal, tidak ada yang tersimpan.
+
+    Returns: (raw_txn_id, draft_id).
     """
-    invoice_no = payload.get("invoice_no", "").strip() or f"TMP-{__import__('uuid').uuid4().hex[:8]}"
+    if not isinstance(payload, dict):
+        raise ValueError("Payload transaksi harus berupa object JSON")
+    invoice_no = str(payload.get("invoice_no") or "").strip()
+    if not invoice_no:
+        # Tanpa nomor invoice, ingest ulang tidak bisa dikenali sebagai duplikat.
+        raise ValueError("invoice_no wajib diisi (dipakai untuk mencegah jurnal dobel)")
     branch_raw = payload.get("branch")
     if isinstance(branch_raw, dict):
         branch_code = branch_raw.get("code") or branch_raw.get("branch_code")
     else:
         branch_code = payload.get("branch_code") or branch_raw
+
+    # Validasi + hitung dulu sebelum menyentuh DB (error input → pesan jelas).
+    from app.calculator import calculate
+
+    calculate(payload)
+
     with get_conn() as conn:
         with conn.cursor() as cur:
             branch_id = resolve_branch_id(cur, branch_code)
-            # Insert raw_transactions. Invoice boleh sama antar-cabang, tetapi
-            # tetap unik di dalam satu cabang.
+            lines = _build_lines(cur, payload)
+
             cur.execute(
-                sql.SQL("""
-                    INSERT INTO raw_transactions (external_id, branch_id, business_date, payload, status)
-                    VALUES (%(external_id)s, %(branch_id)s, %(business_date)s, %(payload)s, 'RECEIVED')
-                    ON CONFLICT (branch_id, external_id)
-                    DO UPDATE SET payload = EXCLUDED.payload, ingested_at = NOW(), status = 'RECEIVED'
-                    RETURNING id, business_date
-                """),
+                """
+                INSERT INTO raw_transactions (external_id, branch_id, business_date, payload, status)
+                VALUES (%(external_id)s, %(branch_id)s, %(business_date)s, %(payload)s, 'DRAFTED')
+                ON CONFLICT (branch_id, external_id) DO NOTHING
+                RETURNING id
+                """,
                 {
                     "external_id": invoice_no,
                     "branch_id": branch_id,
@@ -263,189 +407,105 @@ def ingest_transaction(payload: dict):
                     "payload": Json(payload),
                 },
             )
-            raw_txn = cur.fetchone()
-            raw_txn_id = raw_txn["id"]
+            row = cur.fetchone()
 
-            # Insert journal_drafts header
-            draft_no = f"DRAFT-{invoice_no[:14].upper()}-{__import__('uuid').uuid4().hex[:4].upper()}"
-            cur.execute(
-                sql.SQL("""
-                    INSERT INTO journal_drafts (raw_transaction_id, branch_id, draft_no, journal_date, memo, total_debit, total_credit)
-                    VALUES (%(raw_transaction_id)s, %(branch_id)s, %(draft_no)s,
-                            (SELECT business_date FROM raw_transactions WHERE id = %(raw_transaction_id)s), %(memo)s, 0, 0)
-                    RETURNING id
-                """),
-                {
-                    "raw_transaction_id": raw_txn_id,
-                    "branch_id": branch_id,
-                    "draft_no": draft_no,
-                    "memo": f"Generated for {invoice_no}",
-                },
-            )
-            draft_id = cur.fetchone()["id"]
-
-            # Insert journal_draft_items (deterministic)
-            # Get all accounts from COA
-            cur.execute("SELECT id, account_code, account_name FROM chart_of_accounts WHERE is_active = true")
-            coa_rows = [dict(r) for r in cur.fetchall()]
-            coa_map = {
-                r["account_code"]: CoaAccount(id=r["id"], account_code=r["account_code"], account_name=r["account_name"])
-                for r in coa_rows
-            }
-
-            # Run calculation locally
-            from app.calculator import calculate
-            from app.mapping_rules import build_draft
-
-            result = calculate(payload)
-            draft_lines = build_draft(result, coa_map)
-
-            # Insert each line
-            for item in draft_lines.items:
+            if row is not None:
+                raw_txn_id = row["id"]
+                _audit(cur, "raw_transactions", raw_txn_id, "INSERT", None,
+                       {"external_id": invoice_no, "branch_id": branch_id}, actor)
+                draft_id = None
+            else:
+                # Invoice sudah pernah masuk: kunci barisnya supaya ingest paralel antre.
                 cur.execute(
-                    sql.SQL("""
-                        INSERT INTO journal_draft_items (journal_draft_id, line_no, account_id, debit, credit, description)
-                        VALUES (%(journal_draft_id)s, %(line_no)s, %(account_id)s, %(debit)s, %(credit)s, %(description)s)
-                    """),
+                    """
+                    SELECT id, payload FROM raw_transactions
+                     WHERE branch_id = %(branch_id)s AND external_id = %(external_id)s
+                     FOR UPDATE
+                    """,
+                    {"branch_id": branch_id, "external_id": invoice_no},
+                )
+                existing = cur.fetchone()
+                raw_txn_id = existing["id"]
+                cur.execute(
+                    """
+                    SELECT id, draft_no, status FROM journal_drafts
+                     WHERE raw_transaction_id = %(id)s
+                     ORDER BY id DESC
+                     FOR UPDATE
+                    """,
+                    {"id": raw_txn_id},
+                )
+                drafts = cur.fetchall()
+                locked = [d for d in drafts if d["status"] in LOCKED_STATUSES]
+                if locked:
+                    d = locked[0]
+                    hint = (
+                        "Koreksi harus lewat jurnal pembalik di Accurate."
+                        if d["status"] == "SYNCED"
+                        else "Kembalikan draft ke antrian dulu kalau memang perlu dikoreksi."
+                    )
+                    raise ValueError(
+                        f"Invoice {invoice_no} sudah punya draft {d['draft_no']} berstatus "
+                        f"{d['status']} — tidak ditimpa. {hint}"
+                    )
+                cur.execute(
+                    """
+                    UPDATE raw_transactions
+                       SET payload = %(payload)s, business_date = %(business_date)s,
+                           ingested_at = NOW(), status = 'DRAFTED', error_message = NULL
+                     WHERE id = %(id)s
+                    """,
+                    {"payload": Json(payload), "business_date": payload.get("business_date"), "id": raw_txn_id},
+                )
+                _audit(cur, "raw_transactions", raw_txn_id, "UPDATE",
+                       {"payload": existing["payload"]}, {"payload": payload}, actor)
+                draft_id = drafts[0]["id"] if drafts else None
+                # Bersihkan draft dobel peninggalan versi lama (semuanya belum disetujui).
+                for extra in drafts[1:]:
+                    cur.execute("DELETE FROM journal_drafts WHERE id = %(id)s", {"id": extra["id"]})
+                    _audit(cur, "journal_drafts", extra["id"], "DELETE",
+                           {"draft_no": extra["draft_no"], "status": extra["status"]},
+                           {"reason": "duplikat untuk invoice yang sama"}, actor)
+
+            if draft_id is None:
+                import uuid
+
+                draft_no = f"DRAFT-{invoice_no[:14].upper()}-{uuid.uuid4().hex[:4].upper()}"
+                cur.execute(
+                    """
+                    INSERT INTO journal_drafts (raw_transaction_id, branch_id, draft_no, journal_date, memo, status)
+                    VALUES (%(raw)s, %(branch_id)s, %(draft_no)s, %(journal_date)s, %(memo)s, 'PENDING')
+                    RETURNING id
+                    """,
                     {
-                        "journal_draft_id": draft_id,
-                        "line_no": item.line_no,
-                        "account_id": item.account_id,
-                        "debit": item.debit,
-                        "credit": item.credit,
-                        "description": item.description,
+                        "raw": raw_txn_id,
+                        "branch_id": branch_id,
+                        "draft_no": draft_no,
+                        "journal_date": payload.get("business_date"),
+                        "memo": f"Generated for {invoice_no}",
                     },
                 )
+                draft_id = cur.fetchone()["id"]
+                action = "INSERT"
+            else:
+                cur.execute(
+                    """
+                    UPDATE journal_drafts
+                       SET status = 'PENDING', reviewed_by = NULL, reviewed_at = NULL,
+                           journal_date = %(journal_date)s
+                     WHERE id = %(id)s
+                    """,
+                    {"journal_date": payload.get("business_date"), "id": draft_id},
+                )
+                action = "UPDATE"
 
-            # Update draft totals
-            cur.execute(
-                sql.SQL("UPDATE journal_drafts SET total_debit = %(total_debit)s, total_credit = %(total_credit)s WHERE id = %(draft_id)s"),
-                {
-                    "total_debit": draft_lines.total_debit,
-                    "total_credit": draft_lines.total_credit,
-                    "draft_id": draft_id,
-                },
-            )
-            # Set status to PENDING
-            cur.execute(
-                sql.SQL("UPDATE journal_drafts SET status = 'PENDING' WHERE id = %(draft_id)s"),
-                {"draft_id": draft_id},
-            )
+            _write_draft_lines(cur, draft_id, lines)
+            _audit(cur, "journal_drafts", draft_id, action, None,
+                   {"status": "PENDING", "total_debit": lines.total_debit,
+                    "total_credit": lines.total_credit, "via": "ingest"}, actor)
 
             conn.commit()
             return raw_txn_id, draft_id
-
-
-def get_journal_drafts(status: str | None = None):
-    """Get all journal drafts, optionally filtered by status."""
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            filters = []
-            if status:
-                filters.append("jd.status = %(status)s")
-            where = sql.SQL(" WHERE ") + sql.SQL(" AND ").join(filters) if filters else sql.SQL("")
-            cur.execute(
-                sql.SQL("""
-                    SELECT
-                        jd.id,
-                        jd.draft_no,
-                        jd.journal_date,
-                        jd.memo AS review_memo,
-                        jd.total_debit,
-                        jd.total_credit,
-                        jd.status,
-                        jd.ai_reasoning,
-                        jd.confidence,
-                        jd.reviewed_by,
-                        jd.reviewed_at,
-                        jd.created_at,
-                        rt.external_id,
-                        rt.business_date,
-                        rt.payload,
-                        jsonb_agg(
-                            jsonb_build_object(
-                                'line_no', jdi.line_no,
-                                'account_code', ca.account_code,
-                                'account_id', ca.id,
-                                'account_name', ca.account_name,
-                                'debit', jdi.debit,
-                                'credit', jdi.credit,
-                                'description', jdi.description
-                            )
-                            ORDER BY jdi.line_no
-                        ) AS items
-                    FROM journal_drafts jd
-                    LEFT JOIN raw_transactions rt ON jd.raw_transaction_id = rt.id
-                    LEFT JOIN journal_draft_items jdi ON jd.id = jdi.journal_draft_id
-                    LEFT JOIN chart_of_accounts ca ON jdi.account_id = ca.id
-                    """ + where + sql.SQL(" GROUP BY jd.id, rt.external_id, rt.business_date ORDER BY jd.created_at DESC"))
-                ,
-                {"status": status} if status else {},
-            )
-            return [dict(r) for r in cur.fetchall()]
-
-
-def update_journal_draft_status(draft_id: int, status: str, reviewer: str):
-    """Update draft status to APPROVED, REJECTED, or SYNCED."""
-    from app.calculator import calculate
-    from app.mapping_rules import CoaAccount, build_draft
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            # Refresh calculation (in case payload changed)
-            cur.execute("SELECT payload FROM raw_transactions WHERE id = (SELECT raw_transaction_id FROM journal_drafts WHERE id = %(draft_id)s)", {"draft_id": draft_id})
-            row = cur.fetchone()
-            if not row:
-                raise ValueError(f"draft {draft_id} tidak memiliki raw_transactions")
-            payload = row["payload"]
-
-            # Recalculate
-            result = calculate(payload)
-            cur.execute("SELECT id, account_code, account_name FROM chart_of_accounts WHERE is_active = true")
-            coa_rows = [dict(r) for r in cur.fetchall()]
-            coa_map = {r["account_code"]: CoaAccount(id=r["id"], account_code=r["account_code"], account_name=r["account_name"]) for r in coa_rows}
-
-            draft_lines = build_draft(result, coa_map)
-
-            # Update totals & items
-            cur.execute(
-                sql.SQL("""
-                    UPDATE journal_drafts
-                    SET total_debit = %(total_debit)s,
-                        total_credit = %(total_credit)s,
-                        status = %(status)s,
-                        reviewed_by = %(reviewer)s,
-                        reviewed_at = NOW()
-                    WHERE id = %(draft_id)s
-                """),
-                {
-                    "total_debit": draft_lines.total_debit,
-                    "total_credit": draft_lines.total_credit,
-                    "status": status,
-                    "reviewer": reviewer,
-                    "draft_id": draft_id,
-                },
-            )
-
-            # Upsert items (delete old then insert new)
-            cur.execute("DELETE FROM journal_draft_items WHERE journal_draft_id = %(draft_id)s", {"draft_id": draft_id})
-            for item in draft_lines.items:
-                cur.execute(
-                    sql.SQL("""
-                        INSERT INTO journal_draft_items (journal_draft_id, line_no, account_id, debit, credit, description)
-                        VALUES (%(journal_draft_id)s, %(line_no)s, %(account_id)s, %(debit)s, %(credit)s, %(description)s)
-                    """),
-                    {
-                        "journal_draft_id": draft_id,
-                        "line_no": item.line_no,
-                        "account_id": item.account_id,
-                        "debit": item.debit,
-                        "credit": item.credit,
-                        "description": item.description,
-                    },
-                )
-
-            conn.commit()
 
 
 # --------------------------------------------------------------------------
@@ -541,11 +601,44 @@ def get_draft_by_id(draft_id: int) -> dict | None:
 
 
 def set_draft_status(draft_id: int, status: str, reviewer: str = "Tim Dawend") -> None:
-    """Ubah status satu draft (APPROVED / REJECTED / PENDING / SYNCED)."""
-    if status not in {"PENDING", "APPROVED", "REJECTED", "SYNCED"}:
+    """Ubah status satu draft, mengikuti ALLOWED_TRANSITIONS.
+
+    - Approve ditolak kalau draft tidak punya baris jurnal atau debit ≠ kredit.
+    - SYNCED tidak bisa dibuka lagi.
+    - Setiap perubahan dicatat di audit_log (status lama → baru, oleh siapa).
+    """
+    if status not in ALLOWED_TRANSITIONS:
         raise ValueError(f"Status tidak dikenal: {status}")
     with get_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, status, draft_no, reviewed_by FROM journal_drafts WHERE id = %(id)s FOR UPDATE",
+                {"id": draft_id},
+            )
+            draft = cur.fetchone()
+            if draft is None:
+                raise ValueError(f"Draft {draft_id} tidak ditemukan")
+            current = draft["status"]
+            if status not in ALLOWED_TRANSITIONS.get(current, frozenset()):
+                raise ValueError(
+                    f"Draft {draft['draft_no']} berstatus {current}; tidak bisa diubah ke {status}."
+                )
+            if status == "APPROVED":
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS n, COALESCE(SUM(debit), 0) AS d, COALESCE(SUM(credit), 0) AS c
+                      FROM journal_draft_items WHERE journal_draft_id = %(id)s
+                    """,
+                    {"id": draft_id},
+                )
+                tot = cur.fetchone()
+                if not tot["n"]:
+                    raise ValueError(f"Draft {draft['draft_no']} tidak punya baris jurnal; tidak bisa di-approve.")
+                if tot["d"] != tot["c"]:
+                    raise ValueError(
+                        f"Draft {draft['draft_no']} tidak seimbang (debit {tot['d']} ≠ kredit {tot['c']}); "
+                        "tidak bisa di-approve."
+                    )
             cur.execute(
                 """
                 UPDATE journal_drafts
@@ -556,7 +649,27 @@ def set_draft_status(draft_id: int, status: str, reviewer: str = "Tim Dawend") -
                 """,
                 {"status": status, "reviewer": reviewer, "draft_id": draft_id},
             )
+            _sync_raw_status(cur, draft_id, status)
+            _audit(cur, "journal_drafts", draft_id, "UPDATE",
+                   {"status": current, "reviewed_by": draft["reviewed_by"]},
+                   {"status": status, "reviewed_by": reviewer}, reviewer)
         conn.commit()
+
+
+def draft_history(draft_id: int) -> list[dict]:
+    """Riwayat perubahan satu draft dari audit_log (terlama dulu)."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT created_at, action, actor, old_values, new_values
+                  FROM audit_log
+                 WHERE table_name = 'journal_drafts' AND record_id = %(id)s
+                 ORDER BY created_at, id
+                """,
+                {"id": draft_id},
+            )
+            return [dict(r) for r in cur.fetchall()]
 
 
 def list_coa_rows() -> list[dict]:
@@ -575,117 +688,109 @@ def list_coa_rows() -> list[dict]:
 
 
 def get_stats(branch_code: str | None = None) -> dict:
-    """Ringkasan KPI per cabang; None berarti seluruh cabang."""
-    where = ""
-    params = {}
+    """Ringkasan KPI per cabang; None berarti seluruh cabang.
+
+    ``turnover`` = pendapatan (akun REVENUE: penjualan + service charge, TANPA
+    PB1 karena PB1 itu utang pajak) dari draft APPROVED + SYNCED.
+    """
+    params: dict = {}
+    branch_filter = ""
     if branch_code and _has_branches_table():
-        where = " WHERE branch_id = (SELECT id FROM branches WHERE branch_code = %(branch_code)s)"
+        branch_filter = "branch_id = (SELECT id FROM branches WHERE branch_code = %(branch_code)s)"
         params["branch_code"] = branch_code
+    where = f" WHERE {branch_filter}" if branch_filter else ""
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM raw_transactions" + where, params)
             raw = cur.fetchone()["n"]
             cur.execute(
-                """
-                SELECT status, COUNT(*) AS n, COALESCE(SUM(total_debit), 0) AS amount
-                  FROM journal_drafts
-                """
-                + where
-                + " GROUP BY status",
+                "SELECT status, COUNT(*) AS n FROM journal_drafts" + where + " GROUP BY status",
                 params,
             )
-            per_status = {r["status"]: r for r in cur.fetchall()}
+            per_status = {r["status"]: r["n"] for r in cur.fetchall()}
+            cur.execute(
+                """
+                SELECT COALESCE(SUM(i.credit - i.debit), 0) AS revenue
+                  FROM journal_draft_items i
+                  JOIN journal_drafts d ON d.id = i.journal_draft_id
+                  JOIN chart_of_accounts c ON c.id = i.account_id
+                 WHERE d.status IN ('APPROVED', 'SYNCED')
+                   AND c.account_type = 'REVENUE'
+                """
+                + (" AND d." + branch_filter if branch_filter else ""),
+                params,
+            )
+            revenue = cur.fetchone()["revenue"]
     return {
         "raw_transactions": raw,
-        "pending": per_status.get("PENDING", {}).get("n", 0),
-        "approved": per_status.get("APPROVED", {}).get("n", 0),
-        "rejected": per_status.get("REJECTED", {}).get("n", 0),
-        "synced": per_status.get("SYNCED", {}).get("n", 0),
-        "turnover": float(per_status.get("APPROVED", {}).get("amount", 0)),
+        "pending": per_status.get("PENDING", 0),
+        "approved": per_status.get("APPROVED", 0),
+        "rejected": per_status.get("REJECTED", 0),
+        "synced": per_status.get("SYNCED", 0),
+        "turnover": float(revenue or 0),
     }
 
 
-def reset_all() -> None:
-    """Hapus semua transaksi & draft (COA tidak disentuh). Demo helper."""
+def reset_all(actor: str = "system") -> None:
+    """Hapus semua transaksi & draft (COA, cabang, dan audit_log tidak disentuh). Demo helper.
+
+    ID tidak di-reset, supaya catatan lama di audit_log tidak tertukar dengan
+    draft baru yang kebetulan dapat ID sama.
+    """
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "TRUNCATE journal_draft_items, journal_drafts, raw_transactions RESTART IDENTITY CASCADE"
+                "SELECT (SELECT COUNT(*) FROM raw_transactions) AS raw, "
+                "(SELECT COUNT(*) FROM journal_drafts) AS drafts"
             )
+            counts = dict(cur.fetchone())
+            cur.execute("TRUNCATE journal_draft_items, journal_drafts, raw_transactions CASCADE")
+            _audit(cur, "raw_transactions", None, "DELETE", counts, {"reset_all": True}, actor)
         conn.commit()
 
 
-def recompute_draft(draft_id: int) -> dict:
-    """Re-run rules engine on existing draft (items + totals), status -> PENDING."""
+def recompute_draft(draft_id: int, actor: str = "system") -> dict:
+    """Hitung ulang draft PENDING/REJECTED dari payload-nya; status → PENDING.
+
+    Draft APPROVED/SYNCED ditolak: angka yang sudah disetujui tidak boleh berubah.
+    """
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT r.payload
+                SELECT d.status, d.draft_no, d.total_debit, d.total_credit, r.payload
                   FROM journal_drafts d
                   JOIN raw_transactions r ON r.id = d.raw_transaction_id
                  WHERE d.id = %(draft_id)s
+                 FOR UPDATE OF d
                 """,
                 {"draft_id": draft_id},
             )
             row = cur.fetchone()
-        if not row:
-            raise ValueError(f"Draft {draft_id} tidak ditemukan")
-        payload = row["payload"]
-    # Recalculate using the same deterministic calculator + COA mapping as ingest.
-    # The old implementation passed the raw payload directly to build_draft(),
-    # but build_draft() requires a CalculationResult and a COA map.
-    from app.calculator import calculate
-    from app.mapping_rules import CoaAccount, build_draft
-
-    result = calculate(payload)
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, account_code, account_name FROM chart_of_accounts WHERE is_active = true")
-            coa_rows = [dict(r) for r in cur.fetchall()]
-    coa_map = {
-        r["account_code"]: CoaAccount(
-            id=r["id"], account_code=r["account_code"], account_name=r["account_name"]
-        )
-        for r in coa_rows
-    }
-    new_lines = build_draft(result, coa_map)
-    with get_conn() as conn:
-        with conn.cursor() as cur:
+            if not row:
+                raise ValueError(f"Draft {draft_id} tidak ditemukan")
+            if row["status"] in LOCKED_STATUSES:
+                raise ValueError(
+                    f"Draft {row['draft_no']} berstatus {row['status']}; tidak bisa dihitung ulang."
+                )
+            new_lines = _build_lines(cur, row["payload"])
             cur.execute(
                 """
                 UPDATE journal_drafts
-                   SET total_debit = %(total_debit)s,
-                       total_credit = %(total_credit)s,
-                       status = 'PENDING',
-                       reviewed_by = NULL,
-                       reviewed_at = NULL
+                   SET status = 'PENDING', reviewed_by = NULL, reviewed_at = NULL
                  WHERE id = %(draft_id)s
                 """,
-                {
-                    "total_debit": new_lines.total_debit,
-                    "total_credit": new_lines.total_credit,
-                    "draft_id": draft_id,
-                },
-            )
-            cur.execute(
-                "DELETE FROM journal_draft_items WHERE journal_draft_id = %(draft_id)s",
                 {"draft_id": draft_id},
             )
-            for item in new_lines.items:
-                cur.execute(
-                    """
-                    INSERT INTO journal_draft_items (journal_draft_id, line_no, account_id, debit, credit, description)
-                    VALUES (%(journal_draft_id)s, %(line_no)s, %(account_id)s, %(debit)s, %(credit)s, %(description)s)
-                    """,
-                    {
-                        "journal_draft_id": draft_id,
-                        "line_no": item.line_no,
-                        "account_id": item.account_id,
-                        "debit": item.debit,
-                        "credit": item.credit,
-                        "description": item.description,
-                    },
-                )
+            _write_draft_lines(cur, draft_id, new_lines)
+            _sync_raw_status(cur, draft_id, "PENDING")
+            _audit(cur, "journal_drafts", draft_id, "UPDATE",
+                   {"status": row["status"], "total_debit": row["total_debit"], "total_credit": row["total_credit"]},
+                   {"status": "PENDING", "total_debit": new_lines.total_debit,
+                    "total_credit": new_lines.total_credit, "via": "recompute"}, actor)
         conn.commit()
-    return {"items": len(new_lines.items), "total_debit": float(new_lines.total_debit), "total_credit": float(new_lines.total_credit)}
+    return {
+        "items": len(new_lines.items),
+        "total_debit": float(new_lines.total_debit),
+        "total_credit": float(new_lines.total_credit),
+    }

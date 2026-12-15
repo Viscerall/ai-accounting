@@ -178,3 +178,73 @@ def test_line_discount_is_tracked():
     assert result.line_discounts == D("5000.00")
     assert result.dpp == D("45000.00")
     assert result.tax == D("4500.00")
+
+# ---------------------------------------------------------------------------
+# Regression: kembalian dengan beberapa pembayaran cash
+# ---------------------------------------------------------------------------
+def _base(**kw):
+    p = {
+        "invoice_no": "INV-X",
+        "business_date": "2026-12-01",
+        "tax": {"pb1_rate": 0.10},
+        "lines": [{"item_name": "Paket", "qty": 1, "unit_price": 100000}],
+    }
+    p.update(kw)
+    return p
+
+
+def test_change_is_applied_once_across_multiple_cash_tenders():
+    # Tagihan 110.000, dibayar 50.000 + 100.000 → kembalian 40.000 (sekali saja)
+    result = calculate(
+        _base(payments=[{"method": "CASH", "gross_amount": 50000}, {"method": "CASH", "gross_amount": 100000}])
+    )
+    assert result.change_due == D("40000.00")
+    net = sum(p.net_settlement for p in result.payments)
+    assert net == result.total_due == D("110000.00")
+    assert all(p.net_settlement >= 0 for p in result.payments)
+    assert sum(p.change for p in result.payments) == D("40000.00")
+
+
+def test_change_larger_than_last_cash_tender_spills_to_earlier_one():
+    # Tagihan 110.000, dibayar 200.000 + 10.000 → kembalian 100.000
+    result = calculate(
+        _base(payments=[{"method": "CASH", "gross_amount": 200000}, {"method": "CASH", "gross_amount": 10000}])
+    )
+    assert result.change_due == D("100000.00")
+    assert [p.net_settlement for p in result.payments] == [D("110000.00"), D("0.00")]
+
+
+# ---------------------------------------------------------------------------
+# Validasi input: payload aneh harus ditolak, bukan jadi jurnal "seimbang"
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "payload, message",
+    [
+        (_base(payments=[{"method": "QRIS", "gross_amount": -50000}, {"method": "CASH", "gross_amount": 160000}]), "negatif"),
+        (_base(payments=[{"method": "QRIS", "gross_amount": 110000, "mdr_rate": 1.5}]), "mdr_rate"),
+        (_base(payments=[{"method": "GOPAY", "gross_amount": 110000}]), "belum punya mapping"),
+        (_base(lines=[{"qty": -2, "unit_price": 50000}], payments=[{"method": "CASH", "gross_amount": 0}]), "qty"),
+        (_base(lines=[{"qty": 1, "unit_price": "abc"}], payments=[{"method": "CASH", "gross_amount": 1}]), "unit_price"),
+        (_base(lines=[{"qty": 1, "unit_price": "NaN"}], payments=[{"method": "CASH", "gross_amount": 1}]), "unit_price"),
+        (_base(bill_discount=500000, payments=[{"method": "CASH", "gross_amount": 0}]), "Diskon"),
+        (_base(lines=[{"qty": 1, "unit_price": 1000, "line_discount": 2000}], payments=[{"method": "CASH", "gross_amount": 0}]), "line_discount"),
+        (_base(tax={}, payments=[{"method": "CASH", "gross_amount": 110000}]), "pb1_rate"),
+        (_base(tax={"pb1_rate": 0.1, "tax_inclusive": "false"}, payments=[{"method": "CASH", "gross_amount": 110000}]), "tax_inclusive"),
+        (_base(business_date="01/12/2026", payments=[{"method": "CASH", "gross_amount": 110000}]), "business_date"),
+    ],
+)
+def test_invalid_payload_is_rejected(payload, message):
+    with pytest.raises(ValidationError, match=message):
+        calculate(payload)
+
+
+def test_missing_tax_block_is_rejected_instead_of_assuming_10_percent():
+    p = _base(payments=[{"method": "CASH", "gross_amount": 110000}])
+    p.pop("tax")
+    with pytest.raises(ValidationError, match="pb1_rate"):
+        calculate(p)
+
+
+def test_validation_error_is_a_value_error():
+    # Dashboard menangkap ValueError; error input tidak boleh jadi halaman crash.
+    assert issubclass(ValidationError, ValueError)

@@ -191,35 +191,43 @@ on conflict (account_code) do nothing;
 
 -- ------------------------------------------------------------
 -- SEED: Cabang kafe (multi-cabang)
--- Default 2 cabang. Tambah cabang baru: insert ke tabel `branches`.
--- Contoh: insert into branches (branch_code, branch_name, city)
---         values ('CAB3', 'Cabang Bandung', 'Bandung');
+-- Hanya diisi kalau tabel branches MASIH KOSONG (DB baru). Kalau cabang
+-- sudah pernah diganti/dihapus (mis. migrasi 004), file ini tidak
+-- menghidupkan cabang lama lagi.
+-- Tambah cabang baru lewat dashboard (menu Cabang) atau:
+--   insert into branches (branch_code, branch_name, city)
+--   values ('CAB3', 'Cabang Bandung', 'Bandung');
 -- ------------------------------------------------------------
-insert into branches (branch_code, branch_name, city, opened_at, is_active) values
-  ('PUSAT', 'Cabang Utama', 'Bogor',   '2026-11-01', true),
-  ('CAB2',  'Cabang 2',     'Jakarta', '2026-11-01', true)
-on conflict (branch_code) do nothing;
+insert into branches (branch_code, branch_name, city, is_active)
+select v.code, v.name, v.city, true
+  from (values ('MEKARSARI', 'Mekarsari', 'Bekasi'),
+               ('GALAXY',    'Galaxy',    'Bekasi')) as v(code, name, city)
+ where not exists (select 1 from branches);
 
 -- ------------------------------------------------------------
 -- MIGRASI AMAN MULTI-CABANG (idempotent: aman untuk DB baru & DB lama)
 --  1. tambah kolom branch_id ke tabel transaksi
---  2. default otomatis ke cabang PUSAT
---  3. data lama (branch_id NULL) dipindah ke PUSAT
+--  2. data lama (branch_id NULL) dipindah ke cabang pertama
+--  3. TANPA default cabang: app wajib menyebut cabangnya
 --  4. nomor invoice unik PER CABANG (bukan global) — cabang berbeda
 --     boleh punya nomor invoice yang sama
+--  5. satu transaksi = satu draft jurnal
 -- ------------------------------------------------------------
 do $$
 declare
-  pusat_id bigint;
+  first_branch bigint;
   tbl text;
+  dup_count int;
 begin
-  select id into pusat_id from branches where branch_code = 'PUSAT';
+  select id into first_branch from branches order by id limit 1;
 
   foreach tbl in array array['raw_transactions','journal_drafts','raw_bank_statements','daily_cash_counts']
   loop
     execute format('alter table %I add column if not exists branch_id bigint references branches(id) on delete restrict', tbl);
-    execute format('alter table %I alter column branch_id set default %s', tbl, pusat_id);
-    execute format('update %I set branch_id = %s where branch_id is null', tbl, pusat_id);
+    execute format('alter table %I alter column branch_id drop default', tbl);
+    if first_branch is not null then
+      execute format('update %I set branch_id = %s where branch_id is null', tbl, first_branch);
+    end if;
   end loop;
 
   alter table raw_transactions drop constraint if exists raw_transactions_external_id_key;
@@ -229,10 +237,23 @@ begin
   alter table daily_cash_counts drop constraint if exists daily_cash_counts_close_date_shift_type_cashier_key;
   create unique index if not exists uq_daily_cash_counts_branch_shift
     on daily_cash_counts (branch_id, close_date, shift_type, cashier);
+
+  select count(*) into dup_count from (
+    select raw_transaction_id from journal_drafts
+     group by raw_transaction_id having count(*) > 1
+  ) d;
+  if dup_count = 0 then
+    create unique index if not exists uq_journal_drafts_raw_transaction_id
+      on journal_drafts (raw_transaction_id);
+  else
+    raise warning '% transaksi punya >1 draft — jalankan sql/005_integrity.sql untuk detailnya.', dup_count;
+  end if;
 end $$;
 
+create index if not exists idx_audit_log_record on audit_log (table_name, record_id);
+
 -- ------------------------------------------------------------
--- VERIFIKASI: 8 tabel, 16 akun COA, 2 cabang
+-- VERIFIKASI: 8 tabel, 16 akun COA, daftar cabang
 -- ------------------------------------------------------------
 select 'tabel' as jenis, count(*)::text as jumlah
 from information_schema.tables

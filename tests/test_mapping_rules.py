@@ -102,3 +102,16 @@ def test_reasoning_and_confidence_present():
     draft = build_draft(_qris_sale(), COA)
     assert draft.reasoning
     assert 0 < draft.confidence <= 1
+
+def test_split_cash_with_change_balances():
+    result = calculate(
+        {
+            "invoice_no": "INV-SPLIT-CASH",
+            "business_date": "2026-12-01",
+            "tax": {"pb1_rate": 0.10},
+            "lines": [{"item_name": "Paket", "qty": 1, "unit_price": 100000}],
+            "payments": [{"method": "CASH", "gross_amount": 50000}, {"method": "CASH", "gross_amount": 100000}],
+        }
+    )
+    draft = build_draft(result, COA)
+    assert draft.total_debit == draft.total_credit == D("110000.00")

@@ -32,7 +32,9 @@ try:
     from app.db import (
         branch_usage,
         create_branch,
+        ALLOWED_TRANSITIONS,
         delete_branch,
+        draft_history,
         get_conn,
         get_stats,
         ingest_transaction,
@@ -647,7 +649,7 @@ def render_kpis(stats: dict, branch_count: int) -> None:
         ("Transaksi masuk", num(raw), "", "semua status, sepanjang waktu"),
         ("Menunggu review", num(pending), " hue", "butuh keputusan"),
         ("Disetujui", num(approved), "", "siap dikirim ke Accurate"),
-        ("Turnover", rp(turnover), "", f"dari {num(raw)} transaksi · {num(branch_count)} cabang aktif"),
+        ("Pendapatan", rp(turnover), "", f"draft disetujui, tanpa PB1 · {num(branch_count)} cabang aktif"),
     ]
     body = "".join(
         f'<div class="kpi"><div class="lab">{lab}</div>'
@@ -755,7 +757,7 @@ def render_detail(draft: dict) -> None:
     st.markdown(
         f"""
 <div class="d-head">
-  <div class="row1"><span class="no">{draft['draft_no']}</span>{pill(status)}</div>
+  <div class="row1"><span class="no">{esc(str(draft['draft_no']))}</span>{pill(status)}</div>
   <div class="amt">{rp(draft['total_debit'])}</div>
   <div class="meta-grid">{meta_html}</div>
 </div>
@@ -764,6 +766,7 @@ def render_detail(draft: dict) -> None:
     )
 
     items = draft.get("items") or []
+    balanced = False
     if items:
         sum_debit = sum(it.get("debit", 0) or 0 for it in items)
         sum_credit = sum(it.get("credit", 0) or 0 for it in items)
@@ -790,11 +793,11 @@ def render_detail(draft: dict) -> None:
         body = "".join(
             "<tr>"
             f"<td class='n'>{it['line_no']}</td>"
-            f"<td class='code'>{it['account_code']}</td>"
-            f"<td>{it['account_name']}</td>"
+            f"<td class='code'>{esc(str(it['account_code'] or '—'))}</td>"
+            f"<td>{esc(str(it['account_name'] or '—'))}</td>"
             f"<td class='n'>{rp(it['debit']) if it.get('debit') else '—'}</td>"
             f"<td class='n'>{rp(it['credit']) if it.get('credit') else '—'}</td>"
-            f"<td class='desc'>{it.get('description') or '—'}</td>"
+            f"<td class='desc'>{esc(str(it.get('description') or '—'))}</td>"
             "</tr>"
             for it in items
         )
@@ -815,26 +818,45 @@ def render_detail(draft: dict) -> None:
     else:
         st.caption("Tidak ada baris jurnal pada draft ini.")
 
-    # Status transitions unchanged; only the column layout is simplified.
+    # Aturan status dicek di db.set_draft_status; tombol hanya muncul kalau boleh.
+    def _act(fn, *args) -> None:
+        try:
+            out = fn(*args)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        if isinstance(out, dict) and "items" in out:
+            st.toast(f"{out['items']} baris · {rp(out['total_debit'])}")
+        st.rerun()
+
     if status == "PENDING":
         c1, c2, c3 = st.columns([1, 1, 1.3])
         with c1:
-            if st.button("Approve", key="act_ok", type="primary", width="stretch"):
-                set_draft_status(draft["id"], "APPROVED", REVIEWER)
-                st.rerun()
+            if st.button("Approve", key="act_ok", type="primary", width="stretch", disabled=not balanced):
+                _act(set_draft_status, draft["id"], "APPROVED", REVIEWER)
         with c2:
             if st.button("Reject", key="act_no", type="secondary", width="stretch"):
-                set_draft_status(draft["id"], "REJECTED", REVIEWER)
-                st.rerun()
+                _act(set_draft_status, draft["id"], "REJECTED", REVIEWER)
         with c3:
             if st.button("Hitung ulang", key="act_re", type="secondary", width="stretch"):
-                info = recompute_draft(draft["id"])
-                st.toast(f"{info['items']} baris · {rp(info['total_debit'])}")
-                st.rerun()
-    else:
+                _act(recompute_draft, draft["id"], REVIEWER)
+    elif "PENDING" in ALLOWED_TRANSITIONS.get(status, ()):
         if st.button("Kembalikan ke antrian", key="act_back", type="secondary", width="stretch"):
-            set_draft_status(draft["id"], "PENDING", REVIEWER)
-            st.rerun()
+            _act(set_draft_status, draft["id"], "PENDING", REVIEWER)
+    else:
+        st.caption("Draft sudah tersinkron ke Accurate dan terkunci. Koreksi lewat jurnal pembalik.")
+
+    with st.expander("Riwayat perubahan"):
+        history = draft_history(draft["id"])
+        if not history:
+            st.caption("Belum ada catatan (draft dibuat sebelum audit log aktif).")
+        for h in history:
+            old = (h.get("old_values") or {}).get("status")
+            new = (h.get("new_values") or {}).get("status")
+            via = (h.get("new_values") or {}).get("via")
+            when = h["created_at"].strftime("%d %b %Y %H:%M") if hasattr(h["created_at"], "strftime") else h["created_at"]
+            change = f"{old} → {new}" if old and new and old != new else (new or h["action"])
+            st.markdown(f"`{when}` · **{h['actor']}** · {change}" + (f" ({via})" if via else ""))
 
     with st.expander("Alasan mapping"):
         st.write(draft.get("ai_reasoning") or "Belum ada catatan.")
@@ -855,12 +877,12 @@ def page_coa() -> None:
 
     body = "".join(
         "<tr>"
-        f"<td class='code'>{r['account_code']}</td>"
-        f"<td>{r['account_name']}</td>"
-        f"<td style='color:var(--muted);'>{r['account_type']}</td>"
-        f"<td class='n'>{r['normal_balance']}</td>"
+        f"<td class='code'>{esc(str(r['account_code']))}</td>"
+        f"<td>{esc(str(r['account_name']))}</td>"
+        f"<td style='color:var(--muted);'>{esc(str(r['account_type']))}</td>"
+        f"<td class='n'>{esc(str(r['normal_balance']))}</td>"
         f"<td class='n'>{'Ya' if r['is_active'] else 'Tidak'}</td>"
-        f"<td style='color:var(--muted);'>{(r.get('description') or '—')[:70]}</td>"
+        f"<td style='color:var(--muted);'>{esc((r.get('description') or '—')[:70])}</td>"
         "</tr>"
         for r in rows
     )
@@ -901,9 +923,9 @@ def page_branches() -> None:
     usage = {b["id"]: branch_usage(b["id"]) for b in rows}
     body = "".join(
         "<tr>"
-        f"<td class='code'>{b['branch_code']}</td>"
-        f"<td>{b['branch_name']}</td>"
-        f"<td style='color:var(--muted);'>{b['city'] or '—'}</td>"
+        f"<td class='code'>{esc(str(b['branch_code']))}</td>"
+        f"<td>{esc(str(b['branch_name']))}</td>"
+        f"<td style='color:var(--muted);'>{esc(str(b['city'] or '—'))}</td>"
         f"<td>{pill('SYNCED') if b['is_active'] else '<span class=\"pill pill-negative\">Nonaktif</span>'}</td>"
         f"<td class='n'>{num(usage[b['id']]['raw_transactions'])}</td>"
         f"<td class='n'>{num(usage[b['id']]['drafts'])}</td>"
@@ -932,7 +954,7 @@ def page_branches() -> None:
             city = st.text_input("Kota", placeholder="Bekasi")
             if st.form_submit_button("Tambah", type="primary", width="stretch"):
                 try:
-                    made = create_branch(code, name, city)
+                    made = create_branch(code, name, city, actor=REVIEWER)
                     st.toast(f"Cabang {made['branch_code']} ditambahkan.")
                     st.rerun()
                 except Exception as exc:  # noqa: BLE001
@@ -957,6 +979,7 @@ def page_branches() -> None:
                         branch_name=name,
                         city=city,
                         is_active=active,
+                        actor=REVIEWER,
                     )
                     st.toast(f"Tersimpan: {upd['branch_code']} · {upd['branch_name']}")
                     st.rerun()
@@ -973,7 +996,7 @@ def page_branches() -> None:
         sure = st.checkbox("Saya yakin", key=f"del_ok_{target['id']}")
         if st.button("Hapus permanen", key=f"del_go_{target['id']}", disabled=not sure, type="secondary"):
             try:
-                delete_branch(target["id"])
+                delete_branch(target["id"], actor=REVIEWER)
                 st.toast(f"Cabang {target['branch_code']} dihapus.")
                 st.rerun()
             except Exception as exc:  # noqa: BLE001
@@ -983,6 +1006,26 @@ def page_branches() -> None:
 # ── utils ───────────────────────────────────────────────────────────────────
 def page_utils() -> None:
     samples = load_samples()
+    opts = [b["branch_code"] for b in list_branches(active_only=True)]
+
+    with st.container(key="u_branch"):
+        st.markdown('<div class="sec-h">Cabang tujuan</div>', unsafe_allow_html=True)
+        target = st.selectbox("Cabang tujuan", opts, key="up_branch", label_visibility="collapsed") if opts else None
+        if not opts:
+            st.caption("Belum ada cabang aktif. Tambahkan dulu di menu Cabang.")
+        else:
+            st.caption("Dipakai untuk contoh transaksi dan upload JSON di bawah.")
+
+    def _ingest(payload: dict) -> None:
+        try:
+            payload = dict(payload)
+            payload["branch_code"] = target
+            raw_id, draft_id = ingest_transaction(payload, actor=REVIEWER)
+        except ValueError as exc:  # ValidationError, MappingError, cabang, duplikat terkunci
+            st.error(str(exc))
+            return
+        st.toast(f"Masuk: raw {raw_id}, draft {draft_id}")
+        st.rerun()
 
     with st.container(key="u_samples"):
         st.markdown('<div class="sec-h">Contoh transaksi</div>', unsafe_allow_html=True)
@@ -993,31 +1036,23 @@ def page_utils() -> None:
             with c1:
                 st.markdown(f'<div class="row-name">{esc(name)}</div>', unsafe_allow_html=True)
             with c2:
-                if st.button("Muat", key=f"s_{name}", width="stretch"):
-                    try:
-                        raw_id, draft_id = ingest_transaction(payload)
-                        st.toast(f"Masuk: raw {raw_id}, draft {draft_id}")
-                        st.rerun()
-                    except (ValueError, MappingError) as exc:
-                        st.error(str(exc))
+                if st.button("Muat", key=f"s_{name}", width="stretch", disabled=not target):
+                    _ingest(payload)
 
     with st.container(key="u_upload"):
         st.markdown('<div class="sec-h">Upload JSON</div>', unsafe_allow_html=True)
-        st.caption("Payload transaksi Accurate POS. Cabang diambil dari pilihan di bawah.")
+        st.caption("Payload transaksi Accurate POS. Invoice yang sama di cabang yang sama memperbarui draft lama (kalau belum disetujui).")
         up = st.file_uploader("File JSON", type=["json"], label_visibility="collapsed")
-        opts = [b["branch_code"] for b in list_branches(active_only=True)]
-        target = st.selectbox("Cabang tujuan", opts, key="up_branch") if opts else None
-        if not opts:
-            st.caption("Belum ada cabang aktif. Tambahkan dulu di menu Cabang.")
         if up and st.button("Proses upload", type="primary", disabled=not target, width="stretch"):
             try:
                 payload = json.loads(up.read().decode("utf-8"))
-                payload["branch_code"] = target
-                raw_id, draft_id = ingest_transaction(payload)
-                st.toast(f"Masuk: raw {raw_id}, draft {draft_id}")
-                st.rerun()
-            except (ValueError, MappingError, json.JSONDecodeError) as exc:
-                st.error(str(exc))
+            except ValueError as exc:  # JSONDecodeError / UnicodeDecodeError
+                st.error(f"File bukan JSON yang valid: {exc}")
+            else:
+                if isinstance(payload, dict):
+                    _ingest(payload)
+                else:
+                    st.error("Isi file harus satu object transaksi (bukan list).")
 
     with st.container(key="u_calc"):
         st.markdown('<div class="sec-h">Kalkulator</div>', unsafe_allow_html=True)
@@ -1085,7 +1120,7 @@ def page_utils() -> None:
     with st.expander("Zona berbahaya"):
         st.caption("Menghapus semua transaksi dan draft. COA dan cabang tetap.")
         if st.checkbox("Saya yakin", key="reset_ok") and st.button("Hapus semua data", type="secondary"):
-            reset_all()
+            reset_all(actor=REVIEWER)
             st.toast("Semua data transaksi dihapus.")
             st.rerun()
 

@@ -37,6 +37,14 @@ Ganti dengan paste SQL di browser.
 4. Cek **Table Editor**: 7 tabel + 16 akun COA
 
 File itu **idempotent** — aman di-run dua kali, tidak error.
+Cabang awal (MEKARSARI, GALAXY) hanya diisi kalau tabel `branches` masih
+kosong, jadi cabang yang sudah kamu ganti/hapus tidak muncul lagi.
+
+**Database yang sudah jalan sebelumnya:** paste juga `sql/005_integrity.sql`
+sekali. Isinya: hapus default cabang, kunci "satu transaksi = satu draft",
+dan index audit log. Kalau ada invoice yang punya draft dobel, file itu
+menampilkan daftarnya dan belum memasang kunci — tolak/hapus draft yang
+salah dulu, lalu run lagi.
 
 ---
 
